@@ -69,11 +69,13 @@ def load_env_config() -> Dict[str, str]:
                         config.setdefault("IG_PASSWORD", str(j["password"]).strip())
                     if j.get("default_rps"):
                         config.setdefault("DEFAULT_RPS", str(j["default_rps"]).strip())
+                    if "include_replies" in j:
+                        config.setdefault("INCLUDE_REPLIES", str(j["include_replies"]).strip())
         except Exception:
             pass
 
     # 3. System environment variables override config files
-    for env_key in ("IG_SESSIONID", "IG_COOKIE", "IG_USERNAME", "IG_PASSWORD", "DEFAULT_RPS"):
+    for env_key in ("IG_SESSIONID", "IG_COOKIE", "IG_USERNAME", "IG_PASSWORD", "DEFAULT_RPS", "INCLUDE_REPLIES"):
         val = os.environ.get(env_key)
         if val and val.strip():
             config[env_key] = val.strip()
@@ -343,8 +345,14 @@ def prompt_cookie_interactive() -> Tuple[str, str, str, str]:
     print("   Klik 'Cookies' -> 'https://www.instagram.com' -> salin Value dari 'sessionid'.")
     print("   (Atau di tab 'Network' -> klik salah satu request -> salin seluruh isi header 'Cookie').\n")
 
-    raw_cookie = input("Tempelkan nilai 'sessionid' atau header 'Cookie' di sini: ").strip()
-    sessionid, csrftoken, mid, dsuserid = create_session_from_cookie_input(raw_cookie)
+    while True:
+        raw_cookie = input("Tempelkan nilai 'sessionid' atau header 'Cookie' di sini: ").strip()
+        try:
+            sessionid, csrftoken, mid, dsuserid = create_session_from_cookie_input(raw_cookie)
+            break
+        except LoginError as e:
+            print(f"❌ {e} Silakan coba lagi.\n")
+
     write_cookie_json(sessionid, csrftoken, mid, dsuserid)
     print("✅ Cookie berhasil diverifikasi dan disimpan ke cookie.json!")
 

@@ -1,4 +1,4 @@
 tqdm
-httpx
+httpx[http2]
 requests
 

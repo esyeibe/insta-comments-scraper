@@ -56,8 +56,8 @@ def extract_shortcode(url: str) -> Optional[str]:
     if "/" in url or "." in url:
         m = re.search(r"(?:reel|reels|p|tv)/([^/?#&]+)", url)
         return m.group(1) if m else None
-    # Direct shortcode input (typically 9 to 15 alphanumeric characters, underscores, hyphens)
-    if re.fullmatch(r"[A-Za-z0-9_-]{9,15}", url):
+    # Direct shortcode input (alphanumeric characters, underscores, hyphens)
+    if re.fullmatch(r"[A-Za-z0-9_-]{5,40}", url):
         return url
     return None
 
@@ -108,11 +108,32 @@ async def graphql_request(client: httpx.AsyncClient, query_hash: str, variables:
 
     return data
 
+def _append_reply_edges(
+    edges: List[Dict[str, Any]],
+    flat_lines: List[str],
+    replies_struct: List[Dict[str, Any]],
+) -> None:
+    """Append parsed reply nodes into flat_lines and replies_struct."""
+    for e in edges:
+        r_node = e.get("node", {})
+        r_text = r_node.get("text", "") or ""
+        r_clean = " ".join(r_text.splitlines())
+        r_user = r_node.get("owner", {}).get("username", "")
+        r_time = r_node.get("created_at")
+        r_id = str(r_node.get("id", ""))
+        flat_lines.append(f"  ↳ {r_user}: {r_clean}")
+        replies_struct.append({
+            "id": r_id,
+            "username": r_user,
+            "text": r_text,
+            "created_at": r_time,
+        })
+
 async def process_comment_node(
     client: httpx.AsyncClient,
     node: Dict[str, Any],
     include_replies: bool,
-    limiter: "RateLimiter",
+    request_fn: Any,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """
     Parse a single parent comment node, including its nested reply comments if requested.
@@ -134,53 +155,25 @@ async def process_comment_node(
             initial_edges = threaded.get("edges", [])
             page_info = threaded.get("page_info", {})
 
-            for e in initial_edges:
-                r_node = e.get("node", {})
-                r_text = r_node.get("text", "") or ""
-                r_clean = " ".join(r_text.splitlines())
-                r_user = r_node.get("owner", {}).get("username", "")
-                r_time = r_node.get("created_at")
-                r_id = str(r_node.get("id", ""))
-                flat_lines.append(f"  ↳ {r_user}: {r_clean}")
-                replies_struct.append({
-                    "id": r_id,
-                    "username": r_user,
-                    "text": r_text,
-                    "created_at": r_time,
-                })
+            _append_reply_edges(initial_edges, flat_lines, replies_struct)
 
             has_next = page_info.get("has_next_page", False)
             cursor = page_info.get("end_cursor")
 
             # Fetch remaining replies if not all were included in the parent payload
             if has_next and cursor and comment_id and len(replies_struct) < expected_replies:
-                tries = 0
                 while has_next and cursor:
-                    await limiter.wait()
                     vars_child = {"comment_id": comment_id, "first": COMMENTS_PER_PAGE, "after": cursor}
                     try:
-                        res = await graphql_request(client, CHILD_QUERY_HASH, vars_child)
+                        res = await request_fn(CHILD_QUERY_HASH, vars_child)
                         sub_thread = res.get("data", {}).get("comment", {}).get("edge_threaded_comments", {})
                         sub_edges = sub_thread.get("edges", [])
-                        for e in sub_edges:
-                            r_node = e.get("node", {})
-                            r_text = r_node.get("text", "") or ""
-                            r_clean = " ".join(r_text.splitlines())
-                            r_user = r_node.get("owner", {}).get("username", "")
-                            r_time = r_node.get("created_at")
-                            r_id = str(r_node.get("id", ""))
-                            flat_lines.append(f"  ↳ {r_user}: {r_clean}")
-                            replies_struct.append({
-                                "id": r_id,
-                                "username": r_user,
-                                "text": r_text,
-                                "created_at": r_time,
-                            })
+                        _append_reply_edges(sub_edges, flat_lines, replies_struct)
 
                         sub_pinfo = sub_thread.get("page_info", {})
                         has_next = sub_pinfo.get("has_next_page", False)
                         cursor = sub_pinfo.get("end_cursor")
-                    except Exception:
+                    except ScrapeError:
                         break
 
     struct_item = {
@@ -198,7 +191,7 @@ async def parse_parent_comments(
     client: httpx.AsyncClient,
     data: Dict[str, Any],
     include_replies: bool,
-    limiter: "RateLimiter",
+    request_fn: Any,
 ) -> Tuple[List[str], Dict[str, Any], List[Dict[str, Any]]]:
     try:
         media = data["data"]["shortcode_media"]
@@ -215,7 +208,7 @@ async def parse_parent_comments(
 
     for edge in edges:
         node = edge.get("node", {})
-        node_flat, node_struct = await process_comment_node(client, node, include_replies, limiter)
+        node_flat, node_struct = await process_comment_node(client, node, include_replies, request_fn)
         flat.extend(node_flat)
         struct.append(node_struct)
 
@@ -376,63 +369,36 @@ async def fetch_all_pages(
     session_tuple: Tuple[str, str, str, str],
     rps: float,
     include_replies: bool = True,
+    out_flat: Optional[List[str]] = None,
+    out_struct: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
+    all_flat: List[str] = out_flat if out_flat is not None else []
+    all_struct: List[Dict[str, Any]] = out_struct if out_struct is not None else []
+
     limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
     async with httpx.AsyncClient(http2=True, timeout=httpx.Timeout(25.0, connect=10.0), limits=limits) as client:
         current_session = session_tuple
         headers = headers_from_store(shortcode, current_session)
         client.headers.update(headers)
-
         limiter = RateLimiter(rps)
-        variables = {"shortcode": shortcode, "first": COMMENTS_PER_PAGE}
 
-        await limiter.wait()
-        try:
-            data = await graphql_request(client, PARENT_QUERY_HASH, variables)
-        except AuthenticationError:
-            si, ct, m, du, headers = await refresh_cookies_interactive(shortcode)
-            current_session = (si, ct, m, du)
-            client.headers.update(headers)
-            await limiter.wait()
-            data = await graphql_request(client, PARENT_QUERY_HASH, variables)
-
-        flat, page_info, struct = await parse_parent_comments(client, data, include_replies, limiter)
-        total_count = get_counts_from_first_page(data) or len(struct)
-        total_pages = max(1, ceil(total_count / COMMENTS_PER_PAGE))
-
-        all_flat: List[str] = list(flat)
-        all_struct: List[Dict[str, Any]] = list(struct)
-
-        has_next = page_info.get("has_next_page", False)
-        cursor = page_info.get("end_cursor")
-
-        bar = tqdm(total=total_pages, desc="Fetching comments", unit="page", leave=True)
-        bar.set_postfix_str(f"total: {len(all_flat)}")
-        bar.update(1)
-
-        async def fetch_one(after_cursor: Optional[str]) -> Tuple[List[str], List[Dict[str, Any]], bool, Optional[str]]:
+        async def request_with_retry(query_hash: str, variables: Dict[str, Any]) -> Dict[str, Any]:
             nonlocal current_session, headers
-            await limiter.wait()
-            dj = read_cookie_json()
-            hdrs = headers_from_store(shortcode, current_session) if cookie_json_valid(dj) else headers
-            client.headers.update(hdrs)
-            vars2 = {"shortcode": shortcode, "first": COMMENTS_PER_PAGE}
-            if after_cursor:
-                vars2["after"] = after_cursor
-
             tries = 0
             while True:
                 tries += 1
+                await limiter.wait()
+                dj = read_cookie_json()
+                hdrs = headers_from_store(shortcode, current_session) if cookie_json_valid(dj) else headers
+                client.headers.update(hdrs)
                 try:
-                    d2 = await graphql_request(client, PARENT_QUERY_HASH, vars2)
-                    f2, pinfo2, s2 = await parse_parent_comments(client, d2, include_replies, limiter)
-                    return f2, s2, pinfo2.get("has_next_page", False), pinfo2.get("end_cursor")
+                    return await graphql_request(client, query_hash, variables)
                 except AuthenticationError:
                     si, ct, m, du, hdrs2 = await refresh_cookies_interactive(shortcode)
                     current_session = (si, ct, m, du)
                     headers = hdrs2
                     client.headers.update(headers)
-                    continue
+                    tries = 0
                 except RateLimitError as rle:
                     if tries >= 3:
                         raise ScrapeError(f"Terlalu sering request (Rate Limited): {rle}. Silakan turunkan RPS atau tunggu beberapa saat.")
@@ -444,23 +410,45 @@ async def fetch_all_pages(
                         raise
                     await asyncio.sleep(1.5 * tries)
 
-        current_after = cursor
-        while has_next and current_after:
-            f2, s2, has_next, next_after = await fetch_one(current_after)
-            all_flat.extend(f2)
-            all_struct.extend(s2)
+        async def fetch_page(after_cursor: Optional[str] = None) -> Tuple[List[str], Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+            vars_page: Dict[str, Any] = {"shortcode": shortcode, "first": COMMENTS_PER_PAGE}
+            if after_cursor:
+                vars_page["after"] = after_cursor
+            data = await request_with_retry(PARENT_QUERY_HASH, vars_page)
+            flat, page_info, struct = await parse_parent_comments(client, data, include_replies, request_with_retry)
+            return flat, page_info, struct, data
+
+        flat, page_info, struct, data = await fetch_page()
+        total_count = get_counts_from_first_page(data) or len(struct)
+        total_pages = max(1, ceil(total_count / COMMENTS_PER_PAGE))
+
+        all_flat.extend(flat)
+        all_struct.extend(struct)
+
+        has_next = page_info.get("has_next_page", False)
+        cursor = page_info.get("end_cursor")
+
+        with tqdm(total=total_pages, desc="Fetching comments", unit="page", leave=True) as bar:
             bar.set_postfix_str(f"total: {len(all_flat)}")
             bar.update(1)
-            if len(all_struct) > total_count:
-                total_count = len(all_struct)
-                new_total_pages = max(total_pages, ceil(total_count / COMMENTS_PER_PAGE))
-                if new_total_pages != total_pages:
-                    bar.total = new_total_pages
-                    bar.refresh()
-                    total_pages = new_total_pages
-            current_after = next_after
 
-        bar.close()
+            current_after = cursor
+            while has_next and current_after:
+                f2, pinfo2, s2, _ = await fetch_page(current_after)
+                all_flat.extend(f2)
+                all_struct.extend(s2)
+                has_next = pinfo2.get("has_next_page", False)
+                current_after = pinfo2.get("end_cursor")
+                bar.set_postfix_str(f"total: {len(all_flat)}")
+                bar.update(1)
+                if len(all_struct) > total_count:
+                    total_count = len(all_struct)
+                    new_total_pages = max(total_pages, ceil(total_count / COMMENTS_PER_PAGE))
+                    if new_total_pages != total_pages:
+                        bar.total = new_total_pages
+                        bar.refresh()
+                        total_pages = new_total_pages
+
         return all_flat, all_struct
 
 def prompt_rps() -> float:
@@ -552,9 +540,22 @@ async def amain():
 
     rps = prompt_rps()
     sessionid, csrftoken, mid, dsuserid = load_or_login_get_cookies_interactive()
-    comments_flat, comments_struct = await fetch_all_pages(
-        shortcode, (sessionid, csrftoken, mid, dsuserid), rps, include_replies=include_replies
-    )
+    comments_flat: List[str] = []
+    comments_struct: List[Dict[str, Any]] = []
+    try:
+        await fetch_all_pages(
+            shortcode,
+            (sessionid, csrftoken, mid, dsuserid),
+            rps,
+            include_replies=include_replies,
+            out_flat=comments_flat,
+            out_struct=comments_struct,
+        )
+    except (KeyboardInterrupt, ScrapeError, httpx.RequestError):
+        if comments_struct:
+            print("\n💾 Menyimpan hasil komentar yang sudah berhasil diambil sejauh ini...")
+            write_outputs(shortcode, comments_flat, comments_struct)
+        raise
 
     write_outputs(shortcode, comments_flat, comments_struct)
 
